@@ -23,7 +23,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 use crate::commands::{self, Command, Commands};
 use crate::config::{Config, Position, Theme};
 use crate::dock::logic::Edge;
-use crate::dock::space::DockSpace;
+use crate::dock::space::{DockSpace, EdgeGuards};
 use crate::dock::{self, Dock};
 use crate::drag::{self, Payload};
 use crate::files::{self, FileResults, FileSearch};
@@ -400,6 +400,7 @@ pub fn run() -> Result<()> {
             taskbar_failures: 0,
             dock_space: None,
             pending_dock_space: None,
+            edge_guards: None,
             minimize_hook: None,
             dock: None,
             morph: None,
@@ -585,6 +586,8 @@ struct Launcher {
     /// Room kept for a dock that stays visible.
     dock_space: Option<DockSpace>,
     pending_dock_space: Option<DockSpace>,
+    /// 1 px bottom-edge app bars on secondary monitors while the taskbar is hidden.
+    edge_guards: Option<EdgeGuards>,
     minimize_hook: Option<crate::minimize::Hook>,
     dock: Option<Dock>,
     morph: Option<Morph>,
@@ -1101,6 +1104,16 @@ impl Launcher {
     /// taskbar is hidden. A shown taskbar keeps its own space.
     fn sync_reserve(&mut self) {
         let hidden = self.taskbar.as_ref().is_some_and(TaskbarWorker::is_active);
+        if hidden {
+            if self.edge_guards.is_none() {
+                match EdgeGuards::new() {
+                    Ok(guards) => self.edge_guards = Some(guards),
+                    Err(e) => eprintln!("could not start secondary edge guards: {e}"),
+                }
+            }
+        } else {
+            self.edge_guards = None;
+        }
         let wanted = hidden && self.dock.as_ref().is_some_and(Dock::stays_visible);
         let edge = self.dock.as_ref().map_or(Edge::Bottom, Dock::edge);
         let reserved_extent = self
@@ -3928,6 +3941,10 @@ impl Launcher {
         // Removed last, so Windows works the work area out again from the
         // restored taskbar and the remaining app bars. Waits, so the space
         // is back before Wisp exits.
+        if let Some(guards) = self.edge_guards.take() {
+            let _span = util::perf::Span::new("quit_edge_guards");
+            guards.close();
+        }
         for space in [self.pending_dock_space.take(), self.dock_space.take()]
             .into_iter()
             .flatten()

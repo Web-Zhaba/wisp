@@ -4,7 +4,7 @@
 //! display changes, and gives the space back when the app bar is removed or
 //! Wisp exits.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::os::windows::io::AsRawHandle;
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromRect,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    MonitorFromRect,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -559,6 +560,374 @@ unsafe extern "system" fn space_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 BACKOFF.set(0);
             }
             register(hwnd);
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Reserves 1 physical pixel at the bottom edge of every secondary monitor
+/// using a real hidden app bar (`ABM_NEW` / `ABM_SETPOS`).
+///
+/// This keeps maximized Chromium windows out of exact full-monitor
+/// DirectFlip/MPO states on mixed-Hz setups without calling `SPI_SETWORKAREA`
+/// against Explorer (which resets imperative work-area overrides and triggers
+/// a `WM_SETTINGCHANGE` / `EVENT_OBJECT_SHOW` storm that exhausts Explorer's
+/// 10,000 USER object quota).
+pub struct EdgeGuards {
+    control: HWND,
+    thread: Option<JoinHandle<()>>,
+}
+
+const GUARD_CHECK_TIMER: usize = 1;
+const GUARD_CHECK_MS: u32 = 2000;
+const GUARD_BACKOFF_TICKS: u32 = 5;
+
+struct GuardEntry {
+    hwnd: HWND,
+    bounds: RECT,
+    backoff: u32,
+}
+
+struct GuardState {
+    control: HWND,
+    taskbar_created: u32,
+    guards: Vec<GuardEntry>,
+}
+
+thread_local! {
+    static GUARD_STATE: RefCell<Option<GuardState>> = const { RefCell::new(None) };
+}
+
+impl EdgeGuards {
+    pub fn new() -> Result<Self> {
+        let (ready, started) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("edge guards".into())
+            .spawn(move || run_edge_guards(ready))
+            .map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+        match started.recv() {
+            Ok(Ok(control)) => Ok(Self {
+                control: HWND(control as _),
+                thread: Some(thread),
+            }),
+            Ok(Err(code)) => {
+                let _ = thread.join();
+                Err(Error::from_hresult(code))
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(Error::new(E_FAIL, "The edge guards thread exited"))
+            }
+        }
+    }
+
+    pub fn close(mut self) {
+        self.stop();
+        let Some(thread) = self.thread.take() else { return };
+        let handle = [HANDLE(thread.as_raw_handle())];
+        let deadline = Instant::now() + CLOSE_WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+            let wait = unsafe { MsgWaitForMultipleObjectsEx(Some(&handle), left, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE) };
+            if wait.0 != WAIT_OBJECT_0.0 + 1 {
+                break;
+            }
+            unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            }
+        }
+    }
+
+    fn stop(&self) {
+        unsafe {
+            let _ = PostMessageW(Some(self.control), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+impl Drop for EdgeGuards {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.stop();
+        }
+    }
+}
+
+fn secondary_monitors() -> Vec<(RECT, RECT)> {
+    unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> windows::core::BOOL {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() && info.dwFlags & MONITORINFOF_PRIMARY == 0 {
+            unsafe {
+                (&mut *(data.0 as *mut Vec<(RECT, RECT)>)).push((info.rcMonitor, info.rcWork));
+            }
+        }
+        true.into()
+    }
+    let mut list = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut list as *mut _ as isize));
+    }
+    list
+}
+
+fn guard_bar(hwnd: HWND) -> APPBARDATA {
+    APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        uEdge: ABE_BOTTOM,
+        ..Default::default()
+    }
+}
+
+fn place_guard(hwnd: HWND, bounds: RECT) -> bool {
+    if bounds.bottom <= bounds.top + 1 {
+        return false;
+    }
+    let mut data = guard_bar(hwnd);
+    data.rc = RECT {
+        left: bounds.left,
+        top: bounds.bottom - 1,
+        right: bounds.right,
+        bottom: bounds.bottom,
+    };
+    send(ABM_QUERYPOS, &mut data);
+    data.rc.top = data.rc.bottom - 1;
+    send(ABM_SETPOS, &mut data) != 0
+}
+
+fn register_guard(hwnd: HWND, bounds: RECT) -> bool {
+    let mut data = guard_bar(hwnd);
+    data.uCallbackMessage = WM_APPBAR;
+    if send(ABM_NEW, &mut data) == 0 {
+        return false;
+    }
+    place_guard(hwnd, bounds)
+}
+
+fn remove_guard(hwnd: HWND) {
+    let mut data = guard_bar(hwnd);
+    send(ABM_REMOVE, &mut data);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+fn create_guard_window(class: windows::core::PCWSTR) -> Result<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+    }
+}
+
+fn sync_guards(state: &mut GuardState, force_recheck: bool) {
+    let current = secondary_monitors();
+    // Remove guards for monitors that disappeared or changed bounds.
+    let mut removed = Vec::new();
+    state.guards.retain(|g| {
+        if current.iter().any(|&(b, _)| b == g.bounds) {
+            true
+        } else {
+            removed.push(g.hwnd);
+            false
+        }
+    });
+    for hwnd in removed {
+        remove_guard(hwnd);
+    }
+    // Add guards for newly appeared secondary monitors.
+    for &(bounds, _) in &current {
+        if !state.guards.iter().any(|g| g.bounds == bounds)
+            && bounds.bottom > bounds.top + 1
+            && let Ok(hwnd) = create_guard_window(w!("WispEdgeGuard"))
+        {
+            register_guard(hwnd, bounds);
+            state.guards.push(GuardEntry {
+                hwnd,
+                bounds,
+                backoff: GUARD_BACKOFF_TICKS,
+            });
+        }
+    }
+    if !force_recheck {
+        return;
+    }
+    // Gently re-assert if Explorer forgot an app bar, with backoff so we never loop.
+    for guard in &mut state.guards {
+        let Some(&(_, work)) = current.iter().find(|&&(b, _)| b == guard.bounds) else {
+            continue;
+        };
+        if work.bottom < guard.bounds.bottom {
+            guard.backoff = 0;
+            continue;
+        }
+        if guard.backoff > 0 {
+            guard.backoff -= 1;
+            continue;
+        }
+        place_guard(guard.hwnd, guard.bounds);
+        let refreshed = secondary_monitors();
+        let kept = refreshed
+            .iter()
+            .find(|&&(b, _)| b == guard.bounds)
+            .is_some_and(|&(_, w)| w.bottom < guard.bounds.bottom);
+        if !kept {
+            let mut data = guard_bar(guard.hwnd);
+            send(ABM_REMOVE, &mut data);
+            register_guard(guard.hwnd, guard.bounds);
+        }
+        guard.backoff = GUARD_BACKOFF_TICKS;
+    }
+}
+
+fn run_edge_guards(ready: mpsc::Sender<std::result::Result<usize, HRESULT>>) {
+    let instance = match unsafe { GetModuleHandleW(None) } {
+        Ok(inst) => inst,
+        Err(e) => {
+            let _ = ready.send(Err(e.code()));
+            return;
+        }
+    };
+    let class = w!("WispEdgeGuard");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(edge_guard_proc),
+        hInstance: instance.into(),
+        lpszClassName: class,
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassW(&wc);
+    }
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let control = match create_guard_window(class) {
+        Ok(hwnd) => hwnd,
+        Err(e) => {
+            let _ = ready.send(Err(e.code()));
+            return;
+        }
+    };
+    if ready.send(Ok(control.0 as usize)).is_err() {
+        unsafe {
+            let _ = DestroyWindow(control);
+        }
+        return;
+    }
+    GUARD_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(GuardState {
+            control,
+            taskbar_created,
+            guards: Vec::new(),
+        });
+    });
+    with_guard_state(|state| sync_guards(state, false));
+    unsafe {
+        SetTimer(Some(control), GUARD_CHECK_TIMER, GUARD_CHECK_MS, None);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if let Some(state) = GUARD_STATE.with(|cell| cell.borrow_mut().take()) {
+        for guard in state.guards {
+            remove_guard(guard.hwnd);
+        }
+    }
+}
+
+fn with_guard_state(f: impl FnOnce(&mut GuardState)) {
+    GUARD_STATE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && let Some(state) = slot.as_mut()
+        {
+            f(state);
+        }
+    });
+}
+
+unsafe extern "system" fn edge_guard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let (is_control, taskbar_created) = GUARD_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|s| (s.control == hwnd, s.taskbar_created)))
+            .unwrap_or((false, 0))
+    });
+    match msg {
+        WM_APPBAR if wparam.0 as u32 == ABN_POSCHANGED && !is_control => {
+            with_guard_state(|state| {
+                let Some(idx) = state.guards.iter().position(|g| g.hwnd == hwnd) else {
+                    return;
+                };
+                let bounds = state.guards[idx].bounds;
+                let uncovered = secondary_monitors()
+                    .into_iter()
+                    .find(|&(b, _)| b == bounds)
+                    .is_some_and(|(_, w)| w.bottom >= bounds.bottom);
+                if uncovered && state.guards[idx].backoff == 0 {
+                    state.guards[idx].backoff = GUARD_BACKOFF_TICKS;
+                    place_guard(hwnd, bounds);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if is_control && wparam.0 == GUARD_CHECK_TIMER => {
+            with_guard_state(|state| sync_guards(state, true));
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE if is_control => {
+            unsafe {
+                let _ = ReplyMessage(LRESULT(0));
+            }
+            with_guard_state(|state| sync_guards(state, false));
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE if is_control => {
+            // Answer Explorer immediately; never fight our own SPI_SETWORKAREA broadcast.
+            unsafe {
+                let _ = ReplyMessage(LRESULT(0));
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE if is_control => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), GUARD_CHECK_TIMER);
+            }
+            let guards = GUARD_STATE
+                .with(|cell| cell.borrow_mut().as_mut().map(|s| std::mem::take(&mut s.guards)))
+                .unwrap_or_default();
+            for guard in guards {
+                remove_guard(guard.hwnd);
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        _ if is_control && msg != 0 && msg == taskbar_created => {
+            with_guard_state(|state| {
+                for guard in &mut state.guards {
+                    guard.backoff = GUARD_BACKOFF_TICKS;
+                    register_guard(guard.hwnd, guard.bounds);
+                }
+            });
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

@@ -758,8 +758,10 @@ impl TaskbarHider {
             set_state(desired)?;
         }
         for bar in &current {
-            unsafe {
-                let _ = ShowWindow(HWND(bar.hwnd as _), SW_HIDE);
+            if bar.visible {
+                unsafe {
+                    let _ = ShowWindow(HWND(bar.hwnd as _), SW_HIDE);
+                }
             }
         }
         if bars()?.iter().any(|bar| bar.visible) {
@@ -800,6 +802,17 @@ impl TaskbarHider {
                 } else {
                     target = reclaimed;
                 }
+            }
+            let is_primary = monitor.bounds.left <= 0
+                && monitor.bounds.right > 0
+                && monitor.bounds.top <= 0
+                && monitor.bounds.bottom > 0;
+            // Secondary monitors keep a 1 px bottom-edge reservation via a real
+            // hidden app bar (`dock::space::EdgeGuards`) so maximized Chromium
+            // windows stay out of exact full-monitor DirectFlip/MPO states
+            // without fighting Explorer through SPI_SETWORKAREA.
+            if !is_primary && monitor.work.bottom == monitor.bounds.bottom - 1 {
+                target.bottom = monitor.work.bottom;
             }
             if target != monitor.work {
                 println!("reclaim work area {:?} -> {:?}", monitor.work, target);
